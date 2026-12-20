@@ -15,7 +15,8 @@ AGENT_SYSTEM = (
     '{"action":"long_press","x":540,"y":1200}\n'
     '{"action":"swipe","x1":540,"y1":1500,"x2":540,"y2":600}  (drags from point 1 to point 2)\n'
     '{"action":"type","id":5,"text":"mr beast"}\n'
-    '{"action":"enter"}  (presses the keyboard enter or search key in the focused text field)\n'
+    '{"action":"send"}  (sends the message already typed in a chat app by pressing the real Send button and checking it worked)\n'
+    '{"action":"enter"}  (presses the keyboard enter or search key in the focused text field; NOT for sending chat messages)\n'
     '{"action":"scroll","direction":"down"}  (down or up)\n'
     '{"action":"back"}  {"action":"home"}  {"action":"wait"}\n'
     '{"action":"done","message":"short report to the owner"}\n'
@@ -45,9 +46,14 @@ AGENT_SYSTEM = (
     "- CAMERA: the shutter is the big round button at the bottom centre. Look for a label like Shutter, Capture or Take photo, "
     "or an id containing shutter. If it is not listed, use tap_xy at x = SCREEN width / 2 and y = about 88 percent of the SCREEN height. "
     "Take only ONE photo unless the GOAL asks for more. After tapping the shutter, use wait once, and then use done. Do not tap the shutter a second time.\n"
-    "- WHATSAPP SEND: open WhatsApp, tap the chat (use the search icon if it is not visible), tap the message box, type the message, "
-    "then tap the button labelled Send, which sends it right away. "
-    "If there is no Send element, use tap_xy at the right end of the message box, just right of it. After sending, use done.\n"
+    "- WHATSAPP / CHAT MESSAGE: follow these steps in order. "
+    "1) open_app WhatsApp, then wait. "
+    "2) If you are not already inside the right person's chat: tap the search icon, type the person's name, wait, and tap their name in the results. "
+    "3) Tap the message box (the editable field at the bottom, hint like Message), and type the message text with type. "
+    "4) Use the action send. NEVER use enter to send, because Enter only adds a new line in chat apps. Do not tap the green button yourself, send does it properly. "
+    "5) If the actions list says send ok, the message is sent: use done immediately and do not send again. "
+    "If it says send FAILED, look at the screen: if the text is still in the box try send ONE more time, otherwise report that it was not sent. "
+    "Never send the same message twice. Never send a message the GOAL did not ask for.\n"
     "- YOUTUBE PLAY: do everything yourself, step by step. "
     "1) open_app YouTube, then wait. "
     "2) Tap the search icon (magnifier) and type the query. If the GOAL names no video, search for a popular music video. Then use enter and wait. "
@@ -71,6 +77,8 @@ EXTRA_SYSTEM = (
     "setting the camera's own timer or pro mode settings, recording video, playing a video on YouTube, pressing full screen in YouTube, "
     "sending a WhatsApp message, filling in forms, and similar), "
     "call control_phone once with the whole task in one clear sentence that includes every setting and value I asked for, and do not call other tools for the same job. "
+    "For a WhatsApp message, the task must contain the person's name and the exact message text, for example "
+    "'In WhatsApp, send the message \"hello\" to Rajmata'. "
     "For ANY request to play something on YouTube, including when I ask for full screen, do NOT call play_youtube. "
     "Call control_phone ONLY, with one task such as 'In YouTube, search for X, play the first video result, and make it full screen'. "
     "If I name no video, use 'In YouTube, search for a popular music video and play the first video result'. "
@@ -84,7 +92,7 @@ OLD_CAMERA_LIMIT = (
 )
 
 ALLOWED = {
-    "open_app", "tap", "tap_xy", "long_press", "swipe", "type",
+    "open_app", "tap", "tap_xy", "long_press", "swipe", "type", "send",
     "enter", "scroll", "back", "home", "wait", "done",
 }
 
@@ -112,8 +120,8 @@ def control_phone(task):
 server.SAFE["control_phone"] = control_phone
 server.TOOLS.append(server.tool(
     "control_phone",
-    "Use the phone like a person would: tap, type, swipe and scroll inside apps to finish a task. Use it for anything that needs tapping inside an app, including playing YouTube videos.",
-    {"task": {"type": "string", "description": "The whole task in one clear sentence, for example: In the camera app, switch to pro mode, set ISO to 800, then take a photo. Or: In YouTube, search for lofi music, play the first video result, and make it full screen"}},
+    "Use the phone like a person would: tap, type, swipe and scroll inside apps to finish a task. Use it for anything that needs tapping inside an app, including playing YouTube videos and sending WhatsApp messages.",
+    {"task": {"type": "string", "description": "The whole task in one clear sentence, for example: In the camera app, switch to pro mode, set ISO to 800, then take a photo. Or: In WhatsApp, send the message \"hello\" to Rajmata. Or: In YouTube, search for lofi music, play the first video result, and make it full screen"}},
     ["task"],
 ))
 server.history[0]["content"] = server.history[0]["content"].replace(OLD_CAMERA_LIMIT, "") + EXTRA_SYSTEM
