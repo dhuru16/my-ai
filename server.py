@@ -1,20 +1,24 @@
-import os, time, threading
+import os, time, json, uuid, secrets
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-import ollama
 import httpx
 from ddgs import DDGS
 
 load_dotenv()
 app = FastAPI()
 
-MODEL = "qwen2.5:7b"
+PROVIDER = os.getenv("LLM_PROVIDER", "gemini").lower()
+BASE_URL = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta" if PROVIDER == "gemini" else "").rstrip("/")
+API_KEY = os.getenv("LLM_API_KEY", "")
+MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Kolkata"))
 
 SYSTEM = (
-    "You are OrangeSoda, my personal assistant running privately on my own PC. "
+    "You are OrangeSoda, my personal assistant. "
     "Be short and direct. Use tools when the request needs them. "
     "Answer well-known facts, people and general knowledge directly without searching. "
     "Only call web_search for news, prices, sports scores, or things that may have changed recently. "
@@ -28,15 +32,14 @@ SYSTEM = (
 
 history = [{"role": "system", "content": SYSTEM}]
 pending = None
-timers = []
+fails = {}
 
 # ---------- tools ----------
 def get_time():
-    return datetime.now().strftime("%A %d %B %Y, %I:%M %p")
+    return datetime.now(TZ).strftime("%A %d %B %Y, %I:%M %p")
 
 def set_timer(minutes, label="timer"):
-    timers.append({"label": label, "due": time.time() + float(minutes) * 60})
-    return f"Timer '{label}' set for {minutes} minutes."
+    return "Timers cannot ring in this web version yet. Tell the user to use their phone's clock app for now."
 
 def web_search(query):
     results, err = None, None
@@ -74,15 +77,14 @@ def get_weather(city):
         return f"weather lookup failed: {e}"
 
 def call_contact(name):
-    return f"(demo) Would call {name} now."
+    return f"(demo) Would call {name} now. Real calling needs the Android app."
 
 SAFE = {"get_time": get_time, "set_timer": set_timer, "web_search": web_search, "get_weather": get_weather}
 RISKY = {"call_contact": call_contact}
 
 TOOLS = [
     {"type": "function", "function": {
-        "name": "get_time", "description": "Get the current date and time",
-        "parameters": {"type": "object", "properties": {}}}},
+        "name": "get_time", "description": "Get the current date and time"}},
     {"type": "function", "function": {
         "name": "set_timer", "description": "Set a countdown timer",
         "parameters": {"type": "object",
@@ -106,43 +108,133 @@ TOOLS = [
             "required": ["name"]}}},
 ]
 
-# ---------- timers ----------
-def watcher():
-    while True:
-        now = time.time()
-        for t in timers[:]:
-            if now >= t["due"]:
-                print(f"\n*** TIMER DONE: {t['label']} ***\n", flush=True)
-                timers.remove(t)
-        time.sleep(1)
+# ---------- talking to the cloud model ----------
+def post(url, body, headers):
+    r = None
+    for attempt in range(2):
+        r = httpx.post(url, json=body, headers=headers, timeout=60)
+        if r.status_code in (429, 500, 502, 503) and attempt == 0:
+            time.sleep(3)
+            continue
+        break
+    if r.status_code == 429:
+        raise RuntimeError("The free AI limit was reached. Try again in a minute, or tomorrow if it was the daily cap.")
+    if r.status_code in (401, 403):
+        raise RuntimeError(f"The AI key was rejected ({r.status_code}). Check LLM_API_KEY on Render. Details: {r.text[:200]}")
+    if r.status_code == 404 and PROVIDER == "gemini":
+        try:
+            ms = httpx.get(BASE_URL + "/models", headers={"x-goog-api-key": API_KEY}, params={"pageSize": 100}, timeout=20).json().get("models", [])
+            names = [m["name"].replace("models/", "") for m in ms if "flash" in m["name"] and "generateContent" in m.get("supportedGenerationMethods", [])][:8]
+        except Exception:
+            names = []
+        raise RuntimeError(f"Model '{MODEL}' was not found. Set LLM_MODEL on Render to one of: " + (", ".join(names) or "(could not load the list)"))
+    if r.status_code != 200:
+        raise RuntimeError(f"AI provider error {r.status_code}: {r.text[:300]}")
+    return r.json()
 
-threading.Thread(target=watcher, daemon=True).start()
+def to_gemini(messages):
+    system, contents = "", []
+    def add(role, parts):
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": parts})
+    for m in messages:
+        role = m["role"]
+        if role == "system":
+            system = m["content"]
+        elif role == "user":
+            add("user", [{"text": m["content"]}])
+        elif role == "assistant":
+            parts = []
+            if m.get("content"):
+                parts.append({"text": m["content"]})
+            for c in m.get("tool_calls") or []:
+                if "_part" in c:
+                    parts.append(c["_part"])
+                else:
+                    try:
+                        a = json.loads(c["function"].get("arguments") or "{}")
+                    except Exception:
+                        a = {}
+                    parts.append({"functionCall": {"name": c["function"]["name"], "args": a}})
+            if parts:
+                add("model", parts)
+        elif role == "tool":
+            add("user", [{"functionResponse": {"name": m.get("name", ""), "response": {"result": m["content"]}}}])
+    return system, contents
+
+def llm_gemini(messages):
+    system, contents = to_gemini(messages)
+    body = {"contents": contents,
+            "tools": [{"functionDeclarations": [t["function"] for t in TOOLS]}],
+            "generationConfig": {"temperature": 0.4}}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    data = post(f"{BASE_URL}/models/{MODEL}:generateContent", body,
+                {"x-goog-api-key": API_KEY, "Content-Type": "application/json"})
+    cands = data.get("candidates") or [{}]
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought"))
+    calls = []
+    for p in parts:
+        fc = p.get("functionCall")
+        if fc:
+            calls.append({"id": "call_" + uuid.uuid4().hex[:8], "type": "function",
+                          "function": {"name": fc["name"], "arguments": json.dumps(fc.get("args") or {})},
+                          "_part": p})
+    return {"content": text, "tool_calls": calls}
+
+def llm_openai(messages):
+    body = {"model": MODEL, "messages": messages, "tools": TOOLS, "temperature": 0.4}
+    data = post(BASE_URL + "/chat/completions", body, {"Authorization": "Bearer " + API_KEY})
+    return data["choices"][0]["message"]
+
+def llm(messages):
+    if not API_KEY:
+        raise RuntimeError("LLM_API_KEY is not set on the server.")
+    return llm_gemini(messages) if PROVIDER == "gemini" else llm_openai(messages)
 
 # ---------- memory trimming ----------
 def trim():
-    def role(x):
-        return x["role"] if isinstance(x, dict) else x.role
     while len(history) > 13:
         del history[1]
-    while len(history) > 1 and role(history[1]) != "user":
+    while len(history) > 1 and history[1]["role"] != "user":
         del history[1]
+
+# ---------- security ----------
+def check_auth(request, authorization):
+    fwd = request.headers.get("x-forwarded-for", "")
+    ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+    now = time.time()
+    recent = [t for t in fails.get(ip, []) if now - t < 600]
+    if len(recent) >= 8:
+        raise HTTPException(status_code=429, detail="Too many wrong passwords. Try again in 10 minutes.")
+    token = os.getenv("APP_TOKEN", "")
+    expected = ("Bearer " + token).encode()
+    if not token or not secrets.compare_digest((authorization or "").encode(), expected):
+        recent.append(now)
+        fails[ip] = recent
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    fails.pop(ip, None)
 
 # ---------- chat ----------
 class Msg(BaseModel):
     text: str
 
 @app.post("/chat")
-def chat(msg: Msg, authorization: str = Header(None)):
+def chat(msg: Msg, request: Request, authorization: str = Header(None)):
     global pending
-    if authorization != f"Bearer {os.getenv('APP_TOKEN')}":
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
+    check_auth(request, authorization)
     text = msg.text.strip()
 
     if pending:
         call, pending = pending, None
         if text.lower() in ("yes", "y", "confirm", "ok"):
-            result = RISKY[call["name"]](**call["args"])
+            try:
+                result = RISKY[call["name"]](**call["args"])
+            except Exception as e:
+                result = f"error: {e}"
         else:
             result = "Cancelled."
         history.append({"role": "user", "content": text})
@@ -152,17 +244,30 @@ def chat(msg: Msg, authorization: str = Header(None)):
     history.append({"role": "user", "content": text})
     trim()
     for _ in range(4):
-        reply = ollama.chat(model=MODEL, messages=history, tools=TOOLS, options={"num_ctx": 3072})
-        m = reply.message
-        history.append(m)
-        if not m.tool_calls:
-            return {"reply": m.content}
-        for tc in m.tool_calls:
-            name = tc.function.name
-            args = dict(tc.function.arguments)
+        try:
+            m = llm(history)
+        except Exception as e:
+            return {"reply": str(e)}
+        calls = m.get("tool_calls") or []
+        for c in calls:
+            if not c.get("id"):
+                c["id"] = "call_" + uuid.uuid4().hex[:8]
+        entry = {"role": "assistant", "content": m.get("content") or ""}
+        if calls:
+            entry["tool_calls"] = calls
+        history.append(entry)
+        if not calls:
+            return {"reply": entry["content"] or "(no reply)"}
+        for i, c in enumerate(calls):
+            name = c["function"]["name"]
+            try:
+                args = json.loads(c["function"].get("arguments") or "{}")
+            except Exception:
+                args = {}
             if name in RISKY:
                 pending = {"name": name, "args": args}
-                history.append({"role": "tool", "content": "awaiting user confirmation", "tool_name": name})
+                for c2 in calls[i:]:
+                    history.append({"role": "tool", "tool_call_id": c2["id"], "name": c2["function"]["name"], "content": "awaiting user confirmation"})
                 return {"reply": f"Confirm: {name}({args})? Reply yes or no."}
             if name in SAFE:
                 try:
@@ -171,7 +276,7 @@ def chat(msg: Msg, authorization: str = Header(None)):
                     result = f"error: {e}"
             else:
                 result = "unknown tool"
-            history.append({"role": "tool", "content": str(result), "tool_name": name})
+            history.append({"role": "tool", "tool_call_id": c["id"], "name": name, "content": str(result)})
     return {"reply": "Sorry, I got stuck."}
 
 # ---------- chat page ----------
