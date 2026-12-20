@@ -391,3 +391,6 @@ def chat(msg: Msg, request: Request, authorization: str = Header(None)):
 @app.get("/")
 def home():
     return FileResponse(os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat.html"))
+
+import agent
+
