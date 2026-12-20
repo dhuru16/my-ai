@@ -1,5 +1,6 @@
 import os, time, json, uuid, secrets
 from datetime import datetime
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -57,24 +58,44 @@ def web_search(query):
 
 WMO = {0:"clear sky",1:"mainly clear",2:"partly cloudy",3:"overcast",45:"fog",48:"fog",51:"light drizzle",53:"drizzle",55:"heavy drizzle",61:"light rain",63:"rain",65:"heavy rain",80:"rain showers",81:"rain showers",82:"violent rain showers",95:"thunderstorm",96:"thunderstorm with hail",99:"thunderstorm with hail"}
 
+def _get_json(url, params=None):
+    r = httpx.get(url, params=params, timeout=20, headers={"User-Agent": "OrangeSoda/1.0"})
+    r.raise_for_status()
+    return r.json()
+
+def weather_openmeteo(city):
+    g = _get_json("https://geocoding-api.open-meteo.com/v1/search", {"name": city, "count": 1})
+    if not g.get("results"):
+        raise ValueError("place not found")
+    p = g["results"][0]
+    w = _get_json("https://api.open-meteo.com/v1/forecast", {
+        "latitude": p["latitude"], "longitude": p["longitude"],
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+        "timezone": "auto", "forecast_days": 1})
+    c, d = w["current"], w["daily"]
+    return (f"{p['name']}: {WMO.get(c['weather_code'], 'unknown conditions')}, {c['temperature_2m']} C "
+            f"(feels like {c['apparent_temperature']} C), humidity {c['relative_humidity_2m']}%, wind {c['wind_speed_10m']} km/h. "
+            f"Today: high {d['temperature_2m_max'][0]} C, low {d['temperature_2m_min'][0]} C, "
+            f"chance of rain {d['precipitation_probability_max'][0]}%.")
+
+def weather_wttr(city):
+    d = _get_json("https://wttr.in/" + quote(city), {"format": "j1"})
+    c, t = d["current_condition"][0], d["weather"][0]
+    rain = max(int(h.get("chanceofrain", 0)) for h in t["hourly"])
+    return (f"{city}: {c['weatherDesc'][0]['value']}, {c['temp_C']} C (feels like {c['FeelsLikeC']} C), "
+            f"humidity {c['humidity']}%, wind {c['windspeedKmph']} km/h. "
+            f"Today: high {t['maxtempC']} C, low {t['mintempC']} C, chance of rain {rain}%.")
+
 def get_weather(city):
-    try:
-        g = httpx.get("https://geocoding-api.open-meteo.com/v1/search", params={"name": city, "count": 1}, timeout=15).json()
-        if not g.get("results"):
-            return f"Could not find a place called {city}."
-        p = g["results"][0]
-        w = httpx.get("https://api.open-meteo.com/v1/forecast", params={
-            "latitude": p["latitude"], "longitude": p["longitude"],
-            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
-            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-            "timezone": "auto", "forecast_days": 1}, timeout=15).json()
-        c, d = w["current"], w["daily"]
-        return (f"{p['name']}: {WMO.get(c['weather_code'], 'unknown conditions')}, {c['temperature_2m']} C "
-                f"(feels like {c['apparent_temperature']} C), humidity {c['relative_humidity_2m']}%, wind {c['wind_speed_10m']} km/h. "
-                f"Today: high {d['temperature_2m_max'][0]} C, low {d['temperature_2m_min'][0]} C, "
-                f"chance of rain {d['precipitation_probability_max'][0]}%.")
-    except Exception as e:
-        return f"weather lookup failed: {e}"
+    errs = []
+    for fn in (weather_openmeteo, weather_wttr):
+        try:
+            return fn(city)
+        except Exception as e:
+            print("weather error", fn.__name__, repr(e), flush=True)
+            errs.append(f"{fn.__name__}: {e!r}")
+    return "weather lookup failed: " + "; ".join(errs)
 
 def call_contact(name):
     return f"(demo) Would call {name} now. Real calling needs the Android app."
