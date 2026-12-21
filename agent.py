@@ -15,6 +15,7 @@ AGENT_SYSTEM = (
     "Each turn you get the GOAL, your PROGRESS NOTES, the actions already taken, and a numbered list of what is on the screen. "
     "Reply with ONE JSON object and nothing else. Allowed actions:\n"
     '{"action":"open_app","name":"YouTube"}\n'
+    '{"action":"call","name":"Mom"}  (calls a saved contact; or {"action":"call","number":"+911234567890"} when the owner gave digits)\n'
     '{"action":"tap","id":12}  (taps a listed element by its number)\n'
     '{"action":"tap_xy","x":540,"y":2100}  (taps exact screen coordinates)\n'
     '{"action":"long_press","x":540,"y":1200}\n'
@@ -43,6 +44,13 @@ AGENT_SYSTEM = (
     "- If the actions list contains a WARNING about repeating, obey it at once: do something different, or skip that item.\n"
     "- Never repeat the same failed action more than twice. If one item will not work after two different methods, put it in notes as SKIPPED and continue with the next item.\n"
     "- After open_app, or after tapping something that loads content (a video, a chat, a search), use wait once before judging the screen.\n"
+    "- PHONE CALL: to call someone use the action call. Give the name exactly as the owner said it, for example {\"action\":\"call\",\"name\":\"Mom\"}, "
+    "or give number when the owner said digits. NEVER invent, guess or remember a phone number yourself. "
+    "If the actions list says call ok, the call is being placed: use done at once. "
+    "If it says call dialer, the dialer is open with the number filled in: tap the green Call button (label Call or Dial, or a green phone icon; "
+    "if it is not listed use tap_xy at the bottom centre of the screen). If the phone asks which SIM to use, tap SIM 1. Then use done. "
+    "If it says call FAILED, or AMBIGUOUS, use done and tell the owner exactly what the actions list says (for example which contacts matched, and ask which one they mean). "
+    "Never place the same call twice.\n"
     "- SETTINGS, DIALS AND SLIDERS (camera pro mode: ISO, shutter speed, white balance, focus, exposure): "
     "tap the setting's name or icon first to open its control. The control is usually a horizontal dial or slider. "
     "Change it by swiping horizontally along it (swipe left or right through its middle), NOT by tapping the same spot again. "
@@ -89,6 +97,8 @@ EXTRA_SYSTEM = (
     "call control_phone once with the whole task in one clear sentence that includes every setting and value I asked for, and do not call other tools for the same job. "
     "For a WhatsApp message, the task must contain the person's name and the exact message text, for example "
     "'In WhatsApp, send the message \"hello\" to Rajmata'. "
+    "To phone someone, call control_phone with a task like 'Call Mom' or 'Call +911234567890', using exactly the name or number I gave, "
+    "and do not use any other tool to make the call. "
     "For ANY request to play something on YouTube, including when I ask for full screen, do NOT call play_youtube. "
     "Call control_phone ONLY, with one task such as 'In YouTube, search for X, play the first video result, and make it full screen'. "
     "If I name no video, use 'In YouTube, search for a popular music video and play the first video result'. "
@@ -102,7 +112,7 @@ OLD_CAMERA_LIMIT = (
 )
 
 ALLOWED = {
-    "open_app", "tap", "tap_xy", "long_press", "swipe", "type", "send",
+    "open_app", "call", "tap", "tap_xy", "long_press", "swipe", "type", "send",
     "enter", "scroll", "back", "home", "wait", "done",
 }
 
@@ -130,8 +140,8 @@ def control_phone(task):
 server.SAFE["control_phone"] = control_phone
 server.TOOLS.append(server.tool(
     "control_phone",
-    "Use the phone like a person would: tap, type, swipe and scroll inside apps to finish a task. Use it for anything that needs tapping inside an app, including playing YouTube videos and sending WhatsApp messages.",
-    {"task": {"type": "string", "description": "The whole task in one clear sentence, for example: In the camera app, switch to pro mode, set ISO to 800, then take a photo. Or: In WhatsApp, send the message \"hello\" to Rajmata. Or: In YouTube, search for lofi music, play the first video result, and make it full screen"}},
+    "Use the phone like a person would: tap, type, swipe and scroll inside apps to finish a task. Use it for anything that needs tapping inside an app, including playing YouTube videos, sending WhatsApp messages and calling people.",
+    {"task": {"type": "string", "description": "The whole task in one clear sentence, for example: In the camera app, switch to pro mode, set ISO to 800, then take a photo. Or: In WhatsApp, send the message \"hello\" to Rajmata. Or: Call Mom. Or: In YouTube, search for lofi music, play the first video result, and make it full screen"}},
     ["task"],
 ))
 server.history[0]["content"] = server.history[0]["content"].replace(OLD_CAMERA_LIMIT, "") + EXTRA_SYSTEM
@@ -231,6 +241,15 @@ def clean_action(act):
         return None
     if act["action"] == "open_app" and not isinstance(act.get("name"), str):
         return None
+    if act["action"] == "call":
+        name = act.get("name")
+        number = act.get("number")
+        has_name = isinstance(name, str) and name.strip() != ""
+        has_number = (isinstance(number, str) and number.strip() != "") or is_num(number)
+        if not (has_name or has_number):
+            return None
+        if is_num(number):
+            act["number"] = str(int(number))
     return act
 
 
