@@ -7,7 +7,7 @@ import server
 
 MAX_STEPS = 40
 GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
-TOTAL_BUDGET_SECONDS = 80  # the phone app waits at most 90 seconds
+TOTAL_BUDGET_SECONDS = 60  # fail fast so the phone (90s read timeout) can retry the step instead of hanging
 COOLDOWN = {}  # provider name -> time until which we skip it
 
 AGENT_SYSTEM = (
@@ -42,6 +42,9 @@ AGENT_SYSTEM = (
     "If the actions list says the screen did not change after an action, that action did nothing: never repeat it. "
     "Try tap_xy on the element's own @x,y, a swipe, or a different element.\n"
     "- If the actions list contains a WARNING about repeating, obey it at once: do something different, or skip that item.\n"
+    "- REPEAT RULE (hard): never tap the same target more than TWICE in total, even with a different method or different coordinates. "
+    "If two tries on the same target failed or changed nothing, mark that item SKIPPED in notes, move to the next TODO item, and if none are left finish with done. "
+    "Alternating between two actions (A,B,A,B) is also repeating: stop and skip the item.\n"
     "- Never repeat the same failed action more than twice. If one item will not work after two different methods, put it in notes as SKIPPED and continue with the next item.\n"
     "- After open_app, or after tapping something that loads content (a video, a chat, a search), use wait once before judging the screen.\n"
     "- PHONE CALL: to call someone use the action call. Give the name exactly as the owner said it, for example {\"action\":\"call\",\"name\":\"Mom\"}, "
@@ -61,7 +64,7 @@ AGENT_SYSTEM = (
     "Take only ONE photo unless the GOAL asks for more. After tapping the shutter, use wait once, and then use done. Do not tap the shutter a second time.\n"
     "- WHATSAPP / CHAT MESSAGE: follow these steps in order. "
     "1) open_app WhatsApp, then wait. "
-    "2) If you are not already inside the right person's chat: tap the search icon, type the person's name, wait, and tap their name in the results. "
+    "2) FIRST check the screen header: if you are already inside the right person's chat (their name is the chat title at the top), skip searching completely and go straight to step 3. Only if you are NOT inside their chat: tap the search icon, type the person's name, wait, and tap their name in the results. Never re-open a chat you are already in. "
     "3) Tap the message box (the editable field at the bottom, hint like Message), and type the message text with type. "
     "4) Use the action send. NEVER use enter to send, because Enter only adds a new line in chat apps. Do not tap the green button yourself, send does it properly. "
     "5) If the actions list says send ok, the message is sent: use done immediately and do not send again. "
@@ -103,7 +106,7 @@ EXTRA_SYSTEM = (
     "Call control_phone ONLY, with one task such as 'In YouTube, search for X, play the first video result, and make it full screen'. "
     "If I name no video, use 'In YouTube, search for a popular music video and play the first video result'. "
     "After calling control_phone, say briefly that it is starting and that I can tap Stop on the panel at the top of the screen. "
-    "It needs the OrangeSoda accessibility service to be switched on. "
+    "It needs the Jarvis accessibility service to be switched on. "
 )
 
 OLD_CAMERA_LIMIT = (
@@ -267,7 +270,7 @@ def ask_models(system, prompt):
         left = TOTAL_BUDGET_SECONDS - (time.time() - started)
         if left < 8:
             break
-        timeout = max(8, min(30, left - 2))
+        timeout = max(8, min(20, left - 2))
         try:
             if p["kind"] == "gemini":
                 text = call_gemini(p, system, prompt, timeout)
