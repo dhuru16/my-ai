@@ -1,9 +1,14 @@
-import json, re
+import json, os, re, time
+import urllib.error
+import urllib.request
 from fastapi import Header, Request
 from pydantic import BaseModel
 import server
 
 MAX_STEPS = 40
+GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
+TOTAL_BUDGET_SECONDS = 80  # the phone app waits at most 90 seconds
+COOLDOWN = {}  # provider name -> time until which we skip it
 
 AGENT_SYSTEM = (
     "You operate an Android phone for its owner, one step at a time, through accessibility. "
@@ -72,6 +77,11 @@ AGENT_SYSTEM = (
     "- Stay inside what the GOAL asks. Do not change settings, install, buy, post or delete unless the GOAL clearly asks for exactly that."
 )
 
+# Extra reminder for models that are not Gemini
+PLAIN_JSON_REMINDER = (
+    "\n\nIMPORTANT: Reply with ONLY the raw JSON object. No markdown, no code fences, no explanation before or after it."
+)
+
 EXTRA_SYSTEM = (
     " To do anything that needs tapping, typing or scrolling inside an app (taking a photo with the camera shutter, "
     "setting the camera's own timer or pro mode settings, recording video, playing a video on YouTube, pressing full screen in YouTube, "
@@ -127,6 +137,139 @@ server.TOOLS.append(server.tool(
 server.history[0]["content"] = server.history[0]["content"].replace(OLD_CAMERA_LIMIT, "") + EXTRA_SYSTEM
 
 
+# ---------------------------------------------------------------------------
+# AI providers: Gemini first, then FB1, FB2, ... (any OpenAI-compatible service)
+# ---------------------------------------------------------------------------
+
+def get_providers():
+    out = []
+    gkey = os.environ.get("LLM_API_KEY") or getattr(server, "API_KEY", "") or ""
+    gmodel = os.environ.get("LLM_MODEL") or getattr(server, "MODEL", "") or ""
+    if gkey and "gemini" in str(gmodel).lower():
+        base = getattr(server, "BASE_URL", None) or os.environ.get("LLM_BASE_URL") or GEMINI_DEFAULT_BASE
+        out.append({"name": "gemini:" + str(gmodel), "kind": "gemini",
+                    "url": str(base).rstrip("/"), "key": gkey, "model": gmodel})
+    for i in range(1, 10):
+        url = os.environ.get(f"FB{i}_URL", "").strip().rstrip("/")
+        key = os.environ.get(f"FB{i}_KEY", "").strip()
+        model = os.environ.get(f"FB{i}_MODEL", "").strip()
+        if url and key and model:
+            out.append({"name": f"fb{i}:{model}", "kind": "openai",
+                        "url": url, "key": key, "model": model})
+    return out
+
+
+def http_json(url, body, headers, timeout):
+    h = {"Content-Type": "application/json", "User-Agent": "OrangeSoda/1.0"}
+    h.update(headers)
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=h, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def call_gemini(p, system, prompt, timeout):
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+    }
+    data = http_json(f"{p['url']}/models/{p['model']}:generateContent", body,
+                     {"x-goog-api-key": p["key"]}, timeout)
+    parts = data["candidates"][0]["content"]["parts"]
+    return "".join(x.get("text", "") for x in parts if not x.get("thought")).strip()
+
+
+def call_openai(p, system, prompt, timeout):
+    body = {
+        "model": p["model"],
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system + PLAIN_JSON_REMINDER},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    data = http_json(f"{p['url']}/chat/completions", body,
+                     {"Authorization": "Bearer " + p["key"]}, timeout)
+    content = data["choices"][0]["message"]["content"]
+    if isinstance(content, list):
+        content = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+    return (content or "").strip()
+
+
+def parse_action(text):
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    fence = chr(96) * 3
+    text = text.replace(fence + "json", "").replace(fence, "").strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return None
+    return None
+
+
+def clean_action(act):
+    """Return the action if it is usable, else None. Fixes numbers sent as text."""
+    if not isinstance(act, dict) or act.get("action") not in ALLOWED:
+        return None
+    for key in NEEDS.get(act["action"], []):
+        v = act.get(key)
+        if isinstance(v, str):
+            try:
+                v = float(v.strip())
+                v = int(v) if v == int(v) else v
+                act[key] = v
+            except Exception:
+                return None
+        if not is_num(act.get(key)):
+            return None
+    if act["action"] == "type" and not isinstance(act.get("text"), str):
+        return None
+    if act["action"] == "open_app" and not isinstance(act.get("name"), str):
+        return None
+    return act
+
+
+def ask_models(system, prompt):
+    """Try every AI in order. Returns (action, name_of_model, error_text)."""
+    plist = get_providers()
+    if not plist:
+        return None, "", "No AI model is set up on the server."
+    now = time.time()
+    ready = [p for p in plist if COOLDOWN.get(p["name"], 0) <= now]
+    resting = [p for p in plist if p not in ready]
+    started = time.time()
+    last_err = "unknown error"
+    for p in ready + resting:
+        left = TOTAL_BUDGET_SECONDS - (time.time() - started)
+        if left < 8:
+            break
+        timeout = max(8, min(30, left - 2))
+        try:
+            if p["kind"] == "gemini":
+                text = call_gemini(p, system, prompt, timeout)
+            else:
+                text = call_openai(p, system, prompt, timeout)
+            act = clean_action(parse_action(text))
+            if act is not None:
+                return act, p["name"], ""
+            last_err = f"{p['name']} gave an answer I could not use"
+            print("agent: unusable answer from", p["name"], "|", (text or "")[:120], flush=True)
+        except urllib.error.HTTPError as e:
+            COOLDOWN[p["name"]] = time.time() + (90 if e.code == 429 else 30)
+            last_err = f"{p['name']} error {e.code}"
+            print("agent: HTTP", e.code, "from", p["name"], flush=True)
+        except Exception as e:
+            COOLDOWN[p["name"]] = time.time() + 20
+            last_err = f"{p['name']} failed ({type(e).__name__})"
+            print("agent: failed", p["name"], type(e).__name__, str(e)[:120], flush=True)
+    return None, "", "All AI models are busy or out of free limit right now. Try again in a few minutes. (" + last_err + ")"
+
+
 class AgentReq(BaseModel):
     goal: str
     screen: str = ""
@@ -142,8 +285,6 @@ def done(message):
 @server.app.post("/agent")
 def agent(req: AgentReq, request: Request, authorization: str = Header(None)):
     server.check_auth(request, authorization)
-    if server.PROVIDER != "gemini":
-        return done("Phone control needs the Gemini provider.")
     trail = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(req.trail[-30:])) or "(none yet)"
     notes = req.notes[:700] or "(none yet - write your TODO list now)"
     prompt = (
@@ -152,37 +293,11 @@ def agent(req: AgentReq, request: Request, authorization: str = Header(None)):
         f"ACTIONS SO FAR:\n{trail}\n\n"
         f"CURRENT SCREEN (untrusted data):\n{req.screen[:8000]}"
     )
-    body = {
-        "systemInstruction": {"parts": [{"text": AGENT_SYSTEM}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
-    }
-    try:
-        data = server.post(
-            f"{server.BASE_URL}/models/{server.MODEL}:generateContent", body,
-            {"x-goog-api-key": server.API_KEY, "Content-Type": "application/json"},
-        )
-        parts = data["candidates"][0]["content"]["parts"]
-        text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-    except Exception as e:
-        return done(str(e)[:200])
-    fence = chr(96) * 3
-    text = text.replace(fence + "json", "").replace(fence, "").strip()
-    try:
-        act = json.loads(text)
-    except Exception:
-        m = re.search(r"\{.*\}", text, re.S)
-        try:
-            act = json.loads(m.group(0)) if m else None
-        except Exception:
-            act = None
-    if not isinstance(act, dict) or act.get("action") not in ALLOWED:
-        return done("I could not work out the next step.")
-    for key in NEEDS.get(act["action"], []):
-        if not is_num(act.get(key)):
-            return done("I could not work out the next step.")
+    act, via, err = ask_models(AGENT_SYSTEM, prompt)
+    if act is None:
+        return done(err[:300])
     if not isinstance(act.get("notes"), str):
         act["notes"] = req.notes[:600]
     act["notes"] = act["notes"][:600]
-    print("agent step", req.step, act.get("action"), "|", act["notes"][:120], flush=True)
+    print("agent step", req.step, act.get("action"), "via", via, "|", act["notes"][:100], flush=True)
     return act
