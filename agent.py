@@ -70,6 +70,16 @@ AGENT_SYSTEM = (
     "5) If the actions list says send ok, the message is sent: use done immediately and do not send again. "
     "If it says send FAILED, look at the screen: if the text is still in the box try send ONE more time, otherwise report that it was not sent. "
     "Never send the same message twice. Never send a message the GOAL did not ask for.\n"
+    "- TAKEOVER (the GOAL starts with TAKEOVER): you are chatting with ONE person as the owner until the stop rules below. "
+    "1) Open the app named in the GOAL, wait, and open that person's chat (skip the search if you are already inside it). "
+    "2) Read their latest incoming messages and the recent history. Reply ONLY to their newest incoming message, in the owner's style given in the GOAL, "
+    "short and natural, matching their language (Roman Marathi/Hindi is fine to mirror). Never reply to the owner's own already-sent messages. "
+    "3) NEVER invent facts: no location, plans, promises, money or meetings that the GOAL did not give you. "
+    "If their message needs a fact you do not have, or is sensitive (money, OTP/password, health or family distress, a commitment/meeting, "
+    "or they ask if you are AI/a bot - then say you are the owner's assistant Jarvis), stop and use done to hand back to the owner. "
+    "4) Tap the message box, type the reply, use send. After send ok do NOT finish: use wait, re-read the screen for their next reply, and continue. "
+    "5) Stop with done and a short summary when: they say stop/leave me alone/who is this, no new incoming message appears after waiting, "
+    "the conversation has naturally ended, or you have sent 15 replies. Never repeat a reply you already sent.\n"
     "- YOUTUBE PLAY: do everything yourself, step by step. "
     "1) open_app YouTube, then wait. "
     "2) Tap the search icon (magnifier) and type the query. If the GOAL names no video, search for a popular music video. Then use enter and wait. "
@@ -107,6 +117,9 @@ EXTRA_SYSTEM = (
     "If I name no video, use 'In YouTube, search for a popular music video and play the first video result'. "
     "After calling control_phone, say briefly that it is starting and that I can tap Stop on the panel at the top of the screen. "
     "It needs the Jarvis accessibility service to be switched on. "
+    "If the owner says to take over a conversation (for example 'take over my WhatsApp conversation with Dad' or 'reply to Mom's messages'), "
+    "call control_phone with a task starting exactly with 'TAKEOVER: ' followed by the app, the person's name, and any style instruction the owner gave, "
+    "for example 'TAKEOVER: In WhatsApp, take over the conversation with Dad and reply to his messages as me, short and natural'. "
 )
 
 OLD_CAMERA_LIMIT = (
