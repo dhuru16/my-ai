@@ -24,6 +24,7 @@ SYSTEM = (
     "LANGUAGE: Understand Marathi and Hindi mixed with English, including Roman-script Marathi/Hindi (for example 'jevan zala ka'). Always reply to the owner in simple English, never in Marathi/Hindi. "
     "Answer well-known facts, people and general knowledge directly without searching. "
     "Only call web_search for news, prices, sports scores, or things that may have changed recently. "
+    "For today's news: call web_search with a query like 'latest news headlines India today' (add the place/topic the owner said). Then summarize the actual article results as short bullet headlines with the source name. Never say you could not find news if the results contain any article titles or news links - summarize what is there. "
     "For the time or date, always call get_time again, never reuse an earlier answer. "
     "For weather, always call get_weather. "
     "When I ask for several things in one message, call every tool needed in the same turn. "
@@ -135,11 +136,29 @@ def whatsapp_message(contact, message):
     return phone_action({"type": "whatsapp_message", "contact": str(contact), "message": str(message)},
                         f"Asked the phone to open a WhatsApp chat with {contact} with the message ready. The user must tap send.")
 
+def _fmt_results(results):
+    lines = []
+    for r in results or []:
+        title = r.get("title") or ""
+        body = r.get("body") or r.get("excerpt") or ""
+        href = r.get("href") or r.get("url") or r.get("link") or ""
+        meta = " | ".join(x for x in [r.get("source", ""), r.get("date", "")] if x)
+        lines.append("\n".join(x for x in [title, meta, body, href] if x))
+    return "\n\n".join(lines)
+
 def web_search(query):
+    # News first: DDGS.news returns dated articles, unlike text search which
+    # flooded answers with dictionary/homepage results for news queries.
+    try:
+        news = list(DDGS().news(query, max_results=5))
+        if news:
+            return _fmt_results(news)
+    except Exception as e:
+        print("news search error", repr(e), flush=True)
     results, err = None, None
     for _ in range(3):
         try:
-            results = DDGS().text(query, max_results=3)
+            results = DDGS().text(query, max_results=5)
             if results:
                 break
         except Exception as e:
@@ -147,7 +166,7 @@ def web_search(query):
         time.sleep(1.5)
     if not results:
         return f"search failed: {err}" if err else "no results"
-    return "\n\n".join(f"{r['title']}\n{r['body']}\n{r['href']}" for r in results)
+    return _fmt_results(results)
 
 WMO = {0:"clear sky",1:"mainly clear",2:"partly cloudy",3:"overcast",45:"fog",48:"fog",51:"light drizzle",53:"drizzle",55:"heavy drizzle",61:"light rain",63:"rain",65:"heavy rain",80:"rain showers",81:"rain showers",82:"violent rain showers",95:"thunderstorm",96:"thunderstorm with hail",99:"thunderstorm with hail"}
 
@@ -532,6 +551,33 @@ def chat(msg: Msg, request: Request, authorization: str = Header(None)):
     CLIENT["name"] = msg.client
     reply = run_chat(msg.text.strip())
     return {"reply": reply, "actions": list(ACTIONS)}
+
+# ---------- neural voice (free Microsoft Edge TTS) ----------
+class SpeakReq(BaseModel):
+    text: str
+
+@app.post("/speak")
+def speak_ep(req: SpeakReq, request: Request, authorization: str = Header(None)):
+    from fastapi.responses import JSONResponse
+    check_auth(request, authorization)
+    text = (req.text or "").strip()[:600]
+    if not text:
+        return JSONResponse(status_code=400, content={"error": "empty text"})
+    try:
+        import edge_tts
+    except Exception:
+        return JSONResponse(status_code=503, content={"error": "tts not installed"})
+    try:
+        import asyncio, tempfile
+        voice = os.getenv("TTS_VOICE", "en-GB-OliverNeural").strip() or "en-GB-OliverNeural"
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+        path = tmp.name
+        tmp.close()
+        asyncio.run(edge_tts.Communicate(text, voice).save(path))
+        return FileResponse(path, media_type="audio/mpeg")
+    except Exception as e:
+        print("speak error", repr(e), flush=True)
+        return JSONResponse(status_code=503, content={"error": "tts failed"})
 
 # ---------- chat page ----------
 @app.get("/")
